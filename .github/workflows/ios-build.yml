@@ -26,11 +26,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out private source repo (read-only)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: daffaroffi/utusu.my.id
           ref: ${{ inputs.ref }}
           ssh-key: ${{ secrets.CHECKOUT_KEY }}
+          persist-credentials: false
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -43,8 +44,9 @@ jobs:
         working-directory: ios
         run: xcodebuild -resolvePackageDependencies -project Utusu.xcodeproj -scheme Utusu
 
-      # -quiet keeps output to errors; the filtered tail below never prints
-      # private source lines into the public job log.
+      # All output goes to build.log, pushed to the private dist branch on
+      # failure. The public log carries only a fixed string — filtered error
+      # lines would still leak private file names and symbols.
       - name: Build (unsigned, device SDK)
         working-directory: ios
         run: |
@@ -59,30 +61,60 @@ jobs:
             clean build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" > build.log 2>&1 || { grep -m 30 "error:" build.log | sed -E 's/^[^ ]+\/(Sources|ios)\///' ; exit 1; }
+            CODE_SIGN_IDENTITY="" > build.log 2>&1 || { echo "build failed"; exit 1; }
 
-      - name: Inject build metadata (commit + tanggal)
+      # build.log carries private source/config lines: upload it to the
+      # private dist branch, never into the public log.
+      - name: Push build log to private dist branch (on failure)
+        if: failure()
+        env:
+          DELIVER_KEY: ${{ secrets.DELIVER_KEY }}
+          PRIVATE_REPO: daffaroffi/utusu.my.id
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          test -f ios/build.log
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DELIVER_KEY" > ~/.ssh/id_deliver
+          chmod 600 ~/.ssh/id_deliver
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
+            git clone --depth 1 --branch dist "git@github.com:${PRIVATE_REPO}.git" logwork \
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" logwork; cd logwork; git checkout --orphan dist; git rm -rf -q .; cd ..; }
+          cd logwork
+          git checkout dist 2>/dev/null || git checkout -b dist
+          mkdir -p buildlogs
+          cp ../ios/build.log "buildlogs/ios-build-${RUN_ID}.log"
+          git config user.name "mobile-ci"
+          git config user.email "mobile-ci@users.noreply.github.com"
+          git add -A
+          git commit -m "ci: ios build log (run ${RUN_ID})" --allow-empty
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git push origin dist
+
+      - name: Inject build metadata (source commit + build date)
         working-directory: ios
         run: |
           set -euo pipefail
           PLIST="build/Build/Products/Release-iphoneos/Utusu.app/Info.plist"
-          test -f "$PLIST" || { echo "::error::Info.plist tidak ditemukan"; exit 1; }
+          test -f "$PLIST" || { echo "::error::Info.plist not found"; exit 1; }
+          # GITHUB_SHA belongs to THIS public repo. The source commit is the
+          # checked-out HEAD of the private repo.
+          SRC_SHA="$(git rev-parse HEAD)"
           BUILD_DATE="$(date "+%d %b")"
-          /usr/libexec/PlistBuddy -c "Set :UtusuCommit ${GITHUB_SHA}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :UtusuCommit ${SRC_SHA}" "$PLIST"
           /usr/libexec/PlistBuddy -c "Set :UtusuBuildDate ${BUILD_DATE}" "$PLIST"
-          echo "commit=${GITHUB_SHA:0:7} date=${BUILD_DATE}"
+          echo "SRC_SHA=${SRC_SHA}" >> "$GITHUB_ENV"
 
       - name: Package .ipa
         working-directory: ios
         run: |
           set -euo pipefail
           APP="build/Build/Products/Release-iphoneos/Utusu.app"
-          test -d "$APP" || { echo "::error::Utusu.app tidak ditemukan"; exit 1; }
+          test -d "$APP" || { echo "::error::Utusu.app not found"; exit 1; }
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qr Utusu.ipa Payload
           rm -rf Payload
-          ls -lh Utusu.ipa
 
       - name: Push IPA to private dist branch
         env:
@@ -90,6 +122,8 @@ jobs:
           PRIVATE_REPO: daffaroffi/utusu.my.id
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          INPUT_REF: ${{ inputs.ref }}
+          SRC_SHA: ${{ env.SRC_SHA }}
         run: |
           set -euo pipefail
           mkdir -p ~/.ssh
@@ -98,16 +132,16 @@ jobs:
           ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
           GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
             git clone --depth 1 --branch dist "git@github.com:${PRIVATE_REPO}.git" distwork \
-            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" distwork; cd distwork; git checkout --orphan dist; cd ..; }
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" distwork; cd distwork; git checkout --orphan dist; git rm -rf -q .; cd ..; }
           cd distwork
           git checkout dist 2>/dev/null || git checkout -b dist
           BUILD=$(grep -E 'CFBundleVersion' ../ios/project.yml | head -1 | grep -oE '[0-9]+')
-          SHA7="${GITHUB_SHA::7}"
+          SHA7="${SRC_SHA::7}"
           SLUG="ios-build-${BUILD}"
           mkdir -p "deliveries/${SLUG}"
           cp ../ios/Utusu.ipa "deliveries/${SLUG}/utusu-ios-${BUILD}-${SHA7}.ipa"
           printf 'files=%s\ntag=%s\n' "utusu-ios-${BUILD}-${SHA7}.ipa" "${SLUG}" > "deliveries/${SLUG}/deliver.env"
-          printf 'run_url=%s\nsource_sha=%s\n' "$RUN_URL" "$GITHUB_SHA" > "deliveries/${SLUG}/meta.txt"
+          printf 'run_url=%s\nsource_sha=%s\nref=%s\n' "$RUN_URL" "$SRC_SHA" "$INPUT_REF" > "deliveries/${SLUG}/meta.txt"
           git config user.name "mobile-ci"
           git config user.email "mobile-ci@users.noreply.github.com"
           git add -A
