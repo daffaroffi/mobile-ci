@@ -29,11 +29,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out private source repo (read-only)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: daffaroffi/utusu.my.id
           ref: ${{ inputs.ref }}
           ssh-key: ${{ secrets.CHECKOUT_KEY }}
+          persist-credentials: false
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -62,7 +63,7 @@ jobs:
           DEST_ID=$(printf '%s' "$DEVICE_LINE" \
             | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
           if [ -z "$DEST_ID" ]; then
-            echo "::error::Tidak ada simulator iPhone tersedia"; exit 1
+            echo "::error::No iPhone simulator available"; exit 1
           fi
           echo "Simulator picked: (iPhone)"
           echo "id=$DEST_ID" >> "$GITHUB_OUTPUT"
@@ -80,9 +81,37 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build-for-testing > build.log 2>&1 || { grep -m 30 "error:" build.log | sed -E 's/^[^ ]+\/(Sources|ios)\///' ; exit 1; }
+            build-for-testing > build.log 2>&1 || { echo "build failed"; exit 1; }
 
-      - name: Run UI tests (semua halaman, satu run)
+      # build.log + test.log carry private source/config lines: upload them
+      # to the private dist branch, never into the public log.
+      - name: Push test logs to private dist branch (on failure)
+        if: failure()
+        env:
+          DELIVER_KEY: ${{ secrets.DELIVER_KEY }}
+          PRIVATE_REPO: daffaroffi/utusu.my.id
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DELIVER_KEY" > ~/.ssh/id_deliver
+          chmod 600 ~/.ssh/id_deliver
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
+            git clone --depth 1 --branch dist "git@github.com:${PRIVATE_REPO}.git" logwork \
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" logwork; cd logwork; git checkout --orphan dist; git rm -rf -q .; cd ..; }
+          cd logwork
+          git checkout dist 2>/dev/null || git checkout -b dist
+          mkdir -p buildlogs
+          cp ../ios/build.log "buildlogs/ios-uitest-build-${RUN_ID}.log" 2>/dev/null || true
+          cp ../ios/test.log "buildlogs/ios-uitest-test-${RUN_ID}.log" 2>/dev/null || true
+          git config user.name "mobile-ci"
+          git config user.email "mobile-ci@users.noreply.github.com"
+          git add -A
+          git commit -m "ci: ios uitest logs (run ${RUN_ID})" --allow-empty
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git push origin dist
+
+      - name: Run UI tests (all pages, one run)
         working-directory: ios
         run: |
           set -euo pipefail
@@ -96,7 +125,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            test-without-building > test.log 2>&1 || { grep -m 30 -E "error:|failed" test.log | sed -E 's/^[^ ]+\/(Sources|ios)\///' ; exit 1; }
+            test-without-building > test.log 2>&1 || { echo "uitest failed"; exit 1; }
 
       - name: Extract screenshots from xcresult
         working-directory: ios
@@ -108,7 +137,7 @@ jobs:
               --output-path screenshots 2>/dev/null; then
             echo "Exported attachments."
           else
-            echo "::error::'export attachments' gagal"; exit 1
+            echo "::error::export attachments failed"; exit 1
           fi
           # Count only — never list private file names into the public log.
           echo "png_count=$(find screenshots -name '*.png' | wc -l | tr -d ' ')"
@@ -120,27 +149,30 @@ jobs:
           PRIVATE_REPO: daffaroffi/utusu.my.id
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          INPUT_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
-          test -d screenshots || { echo "::error::tidak ada screenshots/"; exit 1; }
           N=$(find screenshots -name '*.png' | wc -l | tr -d ' ')
-          [ "$N" -gt 0 ] || { echo "::error::0 PNG diekspor"; exit 1; }
+          [ "$N" -gt 0 ] || { echo "::error::0 PNG exported"; exit 1; }
+          # GITHUB_SHA belongs to THIS public repo. The source commit is the
+          # checked-out HEAD of the private repo.
+          SRC_SHA="$(git rev-parse HEAD)"
+          SHA7="${SRC_SHA::7}"
           mkdir -p ~/.ssh
           printf '%s\n' "$DELIVER_KEY" > ~/.ssh/id_deliver
           chmod 600 ~/.ssh/id_deliver
           ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
           GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
             git clone --depth 1 --branch dist "git@github.com:${PRIVATE_REPO}.git" distwork \
-            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" distwork; cd distwork; git checkout --orphan dist; cd ..; }
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" distwork; cd distwork; git checkout --orphan dist; git rm -rf -q .; cd ..; }
           cd distwork
           git checkout dist 2>/dev/null || git checkout -b dist
-          SHA7="${GITHUB_SHA::7}"
           SLUG="uitest-${SHA7}"
           mkdir -p "deliveries/${SLUG}"
           (cd ../ios/screenshots && zip -qr "/tmp/utusu-uitest-${SHA7}.zip" .)
           cp "/tmp/utusu-uitest-${SHA7}.zip" "deliveries/${SLUG}/"
           printf 'files=%s\ntag=%s\n' "utusu-uitest-${SHA7}.zip" "${SLUG}" > "deliveries/${SLUG}/deliver.env"
-          printf 'run_url=%s\nsource_sha=%s\npng_count=%s\n' "$RUN_URL" "$GITHUB_SHA" "$N" > "deliveries/${SLUG}/meta.txt"
+          printf 'run_url=%s\nsource_sha=%s\nref=%s\npng_count=%s\n' "$RUN_URL" "$SRC_SHA" "$INPUT_REF" "$N" > "deliveries/${SLUG}/meta.txt"
           git config user.name "mobile-ci"
           git config user.email "mobile-ci@users.noreply.github.com"
           git add -A
