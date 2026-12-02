@@ -131,6 +131,10 @@ jobs:
         working-directory: ios
         run: |
           set -euo pipefail
+          # export attachments writes into "$output-path/Manifest.json" +
+          # flat UUID files; keep everything under one folder and normalize
+          # names in the SAME step that counted, so the push step can rely
+          # on this exact path.
           mkdir -p screenshots
           if xcrun xcresulttool export attachments \
               --path ResultBundle.xcresult \
@@ -141,6 +145,8 @@ jobs:
           fi
           # Count only — never list private file names into the public log.
           echo "png_count=$(find screenshots -name '*.png' | wc -l | tr -d ' ')"
+          echo "screenshots_dir=$(pwd)/screenshots" >> "$GITHUB_OUTPUT"
+        id: shots
 
       - name: Push screenshots to private dist branch
         if: always()
@@ -152,7 +158,11 @@ jobs:
           INPUT_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
-          N=$(find screenshots -name '*.png' | wc -l | tr -d ' ')
+          # The xcresult exports flat UUID-named PNGs + Manifest.json under
+          # `${{ steps.shots.outputs.screenshots_dir }}`; never re-find in the
+          # step's own cwd (a working-directory reset would miss them).
+          SHOTS_DIR="${{ steps.shots.outputs.screenshots_dir }}"
+          N=$(find "$SHOTS_DIR" -name '*.png' | wc -l | tr -d ' ')
           [ "$N" -gt 0 ] || { echo "::error::0 PNG exported"; exit 1; }
           # GITHUB_SHA belongs to THIS public repo. The source commit is the
           # checked-out HEAD of the private repo.
@@ -169,7 +179,7 @@ jobs:
           git checkout dist 2>/dev/null || git checkout -b dist
           SLUG="uitest-${SHA7}"
           mkdir -p "deliveries/${SLUG}"
-          (cd ../ios/screenshots && zip -qr "/tmp/utusu-uitest-${SHA7}.zip" .)
+          (cd "$SHOTS_DIR" && zip -qr "/tmp/utusu-uitest-${SHA7}.zip" .)
           cp "/tmp/utusu-uitest-${SHA7}.zip" "deliveries/${SLUG}/"
           printf 'files=%s\ntag=%s\n' "utusu-uitest-${SHA7}.zip" "${SLUG}" > "deliveries/${SLUG}/deliver.env"
           printf 'run_url=%s\nsource_sha=%s\nref=%s\npng_count=%s\n' "$RUN_URL" "$SRC_SHA" "$INPUT_REF" "$N" > "deliveries/${SLUG}/meta.txt"
