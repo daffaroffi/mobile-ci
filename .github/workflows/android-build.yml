@@ -1,0 +1,108 @@
+name: Android Build (APK)
+
+# Cross-repo CI. Source lives in the PRIVATE repo daffaroffi/utusu.my.id;
+# this public repo holds workflows only. Build outputs are pushed to the
+# private repo's `dist` branch (opaque, versioned filenames) and a small
+# `ci-deliver.yml` workflow THERE attaches them to a GitHub Release with its
+# own GITHUB_TOKEN. Nothing about the build is published here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch / tag / SHA in the private repo to build"
+        required: false
+        default: "master"
+
+permissions: {}
+
+concurrency:
+  group: android-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out private source repo (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: daffaroffi/utusu.my.id
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.CHECKOUT_KEY }}
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      # -q keeps failure output to exception summaries; a public runner log
+      # must not carry private source/config lines.
+      - name: Unit test + snapshot render
+        working-directory: android
+        run: gradle -q :app:testDebugUnitTest --stacktrace > gradle.log 2>&1 || { grep -m 30 -E "error|FAILED|Exception" gradle.log; exit 1; }
+
+      - name: Build debug APK
+        working-directory: android
+        run: gradle -q :app:assembleDebug --stacktrace > gradle.log 2>&1 || { grep -m 30 -E "error|FAILED|Exception" gradle.log; exit 1; }
+
+      - name: Collect outputs (opaque names)
+        id: collect
+        run: |
+          set -euo pipefail
+          SHA7="${GITHUB_SHA::7}"
+          APK=$(ls android/app/build/outputs/apk/debug/*.apk | head -1)
+          cp "$APK" "utusu-android-${SHA7}.apk"
+          mkdir -p out
+          cp android/app/build/snapshots/*.png out/ 2>/dev/null || true
+          if [ -d out ] && [ -n "$(ls out 2>/dev/null)" ]; then
+            zip -qr "utusu-android-snapshots-${SHA7}.zip" out
+          fi
+          # Deliver payload descriptor: what ci-deliver.yml should attach.
+          {
+            echo "files=utusu-android-${SHA7}.apk"
+            [ -f "utusu-android-snapshots-${SHA7}.zip" ] && echo "files=utusu-android-${SHA7}.apk utusu-android-snapshots-${SHA7}.zip"
+            # v* tag input → release under that tag; else android-<sha>.
+            case "${{ inputs.ref }}" in
+              v*) echo "tag=${{ inputs.ref }}" ;;
+              *)  echo "tag=android-${SHA7}" ;;
+            esac
+          } > deliver.env
+          cat deliver.env | sed 's/files=.*/files=<redacted count only>/'
+
+      - name: Push outputs to private dist branch
+        env:
+          DELIVER_KEY: ${{ secrets.DELIVER_KEY }}
+          PRIVATE_REPO: daffaroffi/utusu.my.id
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DELIVER_KEY" > ~/.ssh/id_deliver
+          chmod 600 ~/.ssh/id_deliver
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
+            git clone --depth 1 --branch dist "git@github.com:${PRIVATE_REPO}.git" distwork \
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" distwork; cd distwork; git checkout --orphan dist; cd ..; }
+          cd distwork
+          git checkout dist 2>/dev/null || git checkout -b dist
+          SLUG="$(cat ../deliver.env | grep '^tag=' | cut -d= -f2)"
+          mkdir -p "deliveries/${SLUG}"
+          cp ../utusu-android-*.apk "deliveries/${SLUG}/" 2>/dev/null || true
+          cp ../utusu-android-snapshots-*.zip "deliveries/${SLUG}/" 2>/dev/null || true
+          cp ../deliver.env "deliveries/${SLUG}/"
+          printf 'run_url=%s\nsource_sha=%s\n' "$RUN_URL" "$GITHUB_SHA" > "deliveries/${SLUG}/meta.txt"
+          git config user.name "mobile-ci"
+          git config user.email "mobile-ci@users.noreply.github.com"
+          git add -A
+          git commit -m "ci: android ${SLUG} (run ${RUN_ID})" --allow-empty
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git push origin dist

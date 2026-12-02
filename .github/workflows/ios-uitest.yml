@@ -1,0 +1,148 @@
+name: iOS UI Screenshot (layout QA)
+
+# Cross-repo CI. Builds the app + UI-test target from the PRIVATE source
+# repo, runs one XCUITest pass that screenshots every page, and pushes the
+# PNGs to the private repo's `dist` branch (release `uitest-<sha>` attached
+# by ci-deliver.yml THERE). Screenshots of a private app are build output —
+# they are never published here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch / tag / SHA in the private repo to test"
+        required: false
+        default: "master"
+
+permissions: {}
+
+concurrency:
+  group: ios-uitest-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    name: Capture screenshots
+    # Loose timeout: cold-booting the simulator alone can take minutes; a
+    # timed-out job reads as "cancelled", not as a code failure.
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - name: Check out private source repo (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: daffaroffi/utusu.my.id
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.CHECKOUT_KEY }}
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Resolve SPM dependencies
+        working-directory: ios
+        run: xcodebuild -resolvePackageDependencies -project Utusu.xcodeproj -scheme Utusu
+
+      # Caches are intentionally absent: a public-repo cache is readable by
+      # anyone with read access and would mirror the private file structure.
+
+      - name: Pick + preboot simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          # simctl sorts runtimes ascending, so the LAST "-- iOS" block holds
+          # the newest runtime; older images fail to boot.
+          DEVICE_LINE=$(xcrun simctl list devices available \
+            | awk '/^-- iOS/{blk=""} {blk = blk "\n" $0} END{print blk}' \
+            | grep -i 'iPhone' \
+            | head -1)
+          DEST_ID=$(printf '%s' "$DEVICE_LINE" \
+            | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
+          if [ -z "$DEST_ID" ]; then
+            echo "::error::Tidak ada simulator iPhone tersedia"; exit 1
+          fi
+          echo "Simulator picked: (iPhone)"
+          echo "id=$DEST_ID" >> "$GITHUB_OUTPUT"
+          xcrun simctl bootstatus "$DEST_ID" -b
+
+      - name: Build for testing
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild -quiet \
+            -project Utusu.xcodeproj \
+            -scheme Utusu \
+            -destination "id=${{ steps.sim.outputs.id }}" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build-for-testing > build.log 2>&1 || { grep -m 30 "error:" build.log | sed -E 's/^[^ ]+\/(Sources|ios)\///' ; exit 1; }
+
+      - name: Run UI tests (semua halaman, satu run)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Utusu.xcodeproj \
+            -scheme Utusu \
+            -destination "id=${{ steps.sim.outputs.id }}" \
+            -derivedDataPath build \
+            -resultBundlePath ResultBundle.xcresult \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            test-without-building > test.log 2>&1 || { grep -m 30 -E "error:|failed" test.log | sed -E 's/^[^ ]+\/(Sources|ios)\///' ; exit 1; }
+
+      - name: Extract screenshots from xcresult
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          mkdir -p screenshots
+          if xcrun xcresulttool export attachments \
+              --path ResultBundle.xcresult \
+              --output-path screenshots 2>/dev/null; then
+            echo "Exported attachments."
+          else
+            echo "::error::'export attachments' gagal"; exit 1
+          fi
+          # Count only — never list private file names into the public log.
+          echo "png_count=$(find screenshots -name '*.png' | wc -l | tr -d ' ')"
+
+      - name: Push screenshots to private dist branch
+        if: always()
+        env:
+          DELIVER_KEY: ${{ secrets.DELIVER_KEY }}
+          PRIVATE_REPO: daffaroffi/utusu.my.id
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          test -d screenshots || { echo "::error::tidak ada screenshots/"; exit 1; }
+          N=$(find screenshots -name '*.png' | wc -l | tr -d ' ')
+          [ "$N" -gt 0 ] || { echo "::error::0 PNG diekspor"; exit 1; }
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DELIVER_KEY" > ~/.ssh/id_deliver
+          chmod 600 ~/.ssh/id_deliver
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
+            git clone --depth 1 --branch dist "git@github.com:${PRIVATE_REPO}.git" distwork \
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" distwork; cd distwork; git checkout --orphan dist; cd ..; }
+          cd distwork
+          git checkout dist 2>/dev/null || git checkout -b dist
+          SHA7="${GITHUB_SHA::7}"
+          SLUG="uitest-${SHA7}"
+          mkdir -p "deliveries/${SLUG}"
+          (cd ../ios/screenshots && zip -qr "/tmp/utusu-uitest-${SHA7}.zip" .)
+          cp "/tmp/utusu-uitest-${SHA7}.zip" "deliveries/${SLUG}/"
+          printf 'files=%s\ntag=%s\n' "utusu-uitest-${SHA7}.zip" "${SLUG}" > "deliveries/${SLUG}/deliver.env"
+          printf 'run_url=%s\nsource_sha=%s\npng_count=%s\n' "$RUN_URL" "$GITHUB_SHA" "$N" > "deliveries/${SLUG}/meta.txt"
+          git config user.name "mobile-ci"
+          git config user.email "mobile-ci@users.noreply.github.com"
+          git add -A
+          git commit -m "ci: ${SLUG} (${N} png, run ${RUN_ID})" --allow-empty
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git push origin dist

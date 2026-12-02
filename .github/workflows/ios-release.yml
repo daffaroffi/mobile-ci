@@ -1,0 +1,101 @@
+name: iOS Release (unsigned IPA)
+
+# Cross-repo CI for tag builds. Dispatch with ref = a v* tag in the PRIVATE
+# repo; the IPA is pushed to the private `dist` branch and attached to a
+# GitHub Release under that same tag by ci-deliver.yml THERE.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "v* tag in the private repo to release"
+        required: true
+        default: "master"
+
+permissions: {}
+
+concurrency:
+  group: ios-release-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    name: Release unsigned IPA
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - name: Check out private source repo (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: daffaroffi/utusu.my.id
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.CHECKOUT_KEY }}
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Resolve SPM dependencies
+        working-directory: ios
+        run: xcodebuild -resolvePackageDependencies -project Utusu.xcodeproj -scheme Utusu
+
+      - name: Build (unsigned, device SDK)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild -quiet \
+            -project Utusu.xcodeproj \
+            -scheme Utusu \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            clean build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" > build.log 2>&1 || { grep -m 30 "error:" build.log | sed -E 's/^[^ ]+\/(Sources|ios)\///' ; exit 1; }
+
+      - name: Package .ipa
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/Utusu.app"
+          test -d "$APP" || { echo "::error::Utusu.app tidak ditemukan"; exit 1; }
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qr Utusu.ipa Payload
+          rm -rf Payload
+          ls -lh Utusu.ipa
+
+      - name: Push IPA to private dist branch
+        env:
+          DELIVER_KEY: ${{ secrets.DELIVER_KEY }}
+          PRIVATE_REPO: daffaroffi/utusu.my.id
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DELIVER_KEY" > ~/.ssh/id_deliver
+          chmod 600 ~/.ssh/id_deliver
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
+            git clone --depth 1 --branch dist "git@github.com:${PRIVATE_REPO}.git" distwork \
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" distwork; cd distwork; git checkout --orphan dist; cd ..; }
+          cd distwork
+          git checkout dist 2>/dev/null || git checkout -b dist
+          TAG="${{ inputs.ref }}"
+          SHA7="${GITHUB_SHA::7}"
+          SLUG="ios-release-${TAG}"
+          mkdir -p "deliveries/${SLUG}"
+          cp ../ios/Utusu.ipa "deliveries/${SLUG}/Utusu-${TAG}.ipa"
+          printf 'files=%s\ntag=%s\n' "Utusu-${TAG}.ipa" "${TAG}" > "deliveries/${SLUG}/deliver.env"
+          printf 'run_url=%s\nsource_sha=%s\n' "$RUN_URL" "$GITHUB_SHA" > "deliveries/${SLUG}/meta.txt"
+          git config user.name "mobile-ci"
+          git config user.email "mobile-ci@users.noreply.github.com"
+          git add -A
+          git commit -m "ci: ${SLUG} (${SHA7}, run ${RUN_ID})" --allow-empty
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git push origin dist
