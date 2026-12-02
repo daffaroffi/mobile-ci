@@ -67,16 +67,15 @@ jobs:
             zip -qr "utusu-android-snapshots-${SHA7}.zip" out
           fi
           # Deliver payload descriptor: what ci-deliver.yml should attach.
-          {
-            echo "files=utusu-android-${SHA7}.apk"
-            [ -f "utusu-android-snapshots-${SHA7}.zip" ] && echo "files=utusu-android-${SHA7}.apk utusu-android-snapshots-${SHA7}.zip"
-            # v* tag input → release under that tag; else android-<sha>.
-            case "${{ inputs.ref }}" in
-              v*) echo "tag=${{ inputs.ref }}" ;;
-              *)  echo "tag=android-${SHA7}" ;;
-            esac
-          } > deliver.env
-          cat deliver.env | sed 's/files=.*/files=<redacted count only>/'
+          FILES="utusu-android-${SHA7}.apk"
+          [ -f "utusu-android-snapshots-${SHA7}.zip" ] && FILES="${FILES} utusu-android-snapshots-${SHA7}.zip"
+          # v* tag input → release under that tag; else android-<sha>.
+          case "${{ inputs.ref }}" in
+            v*) TAG="${{ inputs.ref }}" ;;
+            *)  TAG="android-${SHA7}" ;;
+          esac
+          printf 'files=%s\ntag=%s\n' "$FILES" "$TAG" > deliver.env
+          echo "tag=${TAG}"
 
       - name: Push outputs to private dist branch
         env:
