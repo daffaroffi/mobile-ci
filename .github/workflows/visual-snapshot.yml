@@ -97,9 +97,13 @@ jobs:
             [ -n "$APP" ] || { echo "::warning::no .app in harness/$d"; continue; }
             BID=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")
             xcrun simctl install "$SIM_ID" "$APP"
-            xcrun simctl launch "$SIM_ID" "$BID" || { echo "::warning::launch failed $BID"; continue; }
+            if [ "$d" = "morph" ]; then
+              SIMCTL_CHILD_MORPH_T=0.4 xcrun simctl launch "$SIM_ID" "$BID"
+            else
+              xcrun simctl launch "$SIM_ID" "$BID"
+            fi
             sleep 4
-            xcrun simctl io "$SIM_ID" screenshot "snapshots/${d}.png" || true
+            xcrun simctl io "$SIM_ID" screenshot "snapshots/${d}.png"
             xcrun simctl terminate "$SIM_ID" "$BID" 2>/dev/null || true
           done
           N=$(find snapshots -name '*.png' | wc -l | tr -d ' ')
