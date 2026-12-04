@@ -29,7 +29,7 @@ jobs:
     name: Capture layout snapshots
     # Loose timeout: cold-booting the simulator alone can take minutes; a
     # timed-out job reads as "cancelled", not as a code failure.
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - name: Check out private source repo (read-only)
@@ -59,8 +59,7 @@ jobs:
           echo "id=$DEST_ID" >> "$GITHUB_OUTPUT"
           xcrun simctl bootstatus "$DEST_ID" -b
 
-      # THEOS is only needed by harness build scripts that run logos.pl over
-      # .x sources. A shallow theos clone with just bin/logos.pl is enough.
+      # Theos provides Logos for harness scripts that compile .x tweak sources.
       - name: Install theos (logos generator only)
         run: |
           set -euo pipefail
