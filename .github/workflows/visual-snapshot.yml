@@ -1,0 +1,144 @@
+name: Visual Snapshot (layout study)
+
+# Cross-repo CI. Builds the layout-study harness apps from the PRIVATE source
+# repo, runs each one in the simulator, screenshots every screen, and pushes
+# the PNGs to that private repo's `dist` branch (release `uitest-<sha7>`
+# attached by ci-deliver.yml THERE). Screenshots of a private app are build
+# output — they are never published here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch / tag / SHA in the private source repo"
+        required: false
+        default: "main"
+      screens:
+        description: "Harness dirs to capture (space-separated, empty = all)"
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: visual-snapshot-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  snapshot:
+    name: Capture layout snapshots
+    # Loose timeout: cold-booting the simulator alone can take minutes; a
+    # timed-out job reads as "cancelled", not as a code failure.
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - name: Check out private source repo (read-only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: daffaroffi/ui-study-archive
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.READONLY_TAURUS_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Pick + preboot simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          # simctl sorts runtimes ascending, so the LAST "-- iOS" block holds
+          # the newest runtime; older images fail to boot.
+          DEVICE_LINE=$(xcrun simctl list devices available \
+            | awk '/^-- iOS/{blk=""} {blk = blk "\n" $0} END{print blk}' \
+            | grep -i 'iPhone' \
+            | head -1)
+          DEST_ID=$(printf '%s' "$DEVICE_LINE" \
+            | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
+          if [ -z "$DEST_ID" ]; then
+            echo "::error::No iPhone simulator available"; exit 1
+          fi
+          echo "Simulator picked: (iPhone)"
+          echo "id=$DEST_ID" >> "$GITHUB_OUTPUT"
+          xcrun simctl bootstatus "$DEST_ID" -b
+
+      # THEOS is only needed by harness build scripts that run logos.pl over
+      # .x sources. A shallow theos clone with just bin/logos.pl is enough.
+      - name: Install theos (logos generator only)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Build + capture each harness
+        id: shots
+        env:
+          SIM_ID: ${{ steps.sim.outputs.id }}
+          SCREENS: ${{ inputs.screens }}
+        run: |
+          set -euo pipefail
+          mkdir -p snapshots
+          # Only harnesses whose build.sh actually produces a simulator .app
+          # (the rest are Mac/CLI engine tests — no screenshot surface).
+          ALL=""
+          for d in harness/*/; do
+            d=$(basename "$d")
+            [ -f "harness/$d/build.sh" ] || continue
+            if grep -qE '\$OUT/[A-Za-z-]+\.app|build/[A-Za-z-]+\.app' "harness/$d/build.sh"; then
+              ALL="$ALL $d"
+            fi
+          done
+          LIST=${SCREENS:-$ALL}
+          echo "Capturing: $LIST"
+          for d in $LIST; do
+            echo "=== harness/$d ==="
+            if ! (cd "harness/$d" && THEOS="$HOME/theos" ./build.sh); then
+              echo "::warning::harness/$d build failed"
+              continue
+            fi
+            APP=$(find "harness/$d/build" -maxdepth 1 -name '*.app' | head -1)
+            [ -n "$APP" ] || { echo "::warning::no .app in harness/$d"; continue; }
+            BID=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")
+            xcrun simctl install "$SIM_ID" "$APP"
+            xcrun simctl launch "$SIM_ID" "$BID" || { echo "::warning::launch failed $BID"; continue; }
+            sleep 4
+            xcrun simctl io "$SIM_ID" screenshot "snapshots/${d}.png" || true
+            xcrun simctl terminate "$SIM_ID" "$BID" 2>/dev/null || true
+          done
+          N=$(find snapshots -name '*.png' | wc -l | tr -d ' ')
+          echo "png_count=$N"
+          [ "$N" -gt 0 ] || { echo "::error::0 PNG captured"; exit 1; }
+          echo "snapshots_dir=$(pwd)/snapshots" >> "$GITHUB_OUTPUT"
+
+      - name: Push snapshots to private dist branch
+        if: always()
+        env:
+          DELIVER_KEY: ${{ secrets.DELIVER_TAURUS_SSH_KEY }}
+          PRIVATE_REPO: daffaroffi/ui-study-archive
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          SHOTS_DIR="${{ steps.shots.outputs.snapshots_dir }}"
+          N=$(find "$SHOTS_DIR" -name '*.png' | wc -l | tr -d ' ')
+          [ "$N" -gt 0 ] || { echo "::error::0 PNG captured"; exit 1; }
+          SRC_SHA="$(git rev-parse HEAD)"
+          SHA7="${SRC_SHA::7}"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DELIVER_KEY" > ~/.ssh/id_deliver
+          chmod 600 ~/.ssh/id_deliver
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
+            git clone --depth 1 --branch dist "git@github.com:${PRIVATE_REPO}.git" distwork \
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" distwork; cd distwork; git checkout --orphan dist; git rm -rf -q .; cd ..; }
+          cd distwork
+          git checkout dist 2>/dev/null || git checkout -b dist
+          SLUG="uitest-${SHA7}"
+          mkdir -p "deliveries/${SLUG}"
+          (cd "$SHOTS_DIR" && zip -qr "/tmp/study-snapshot-${SHA7}.zip" .)
+          cp "/tmp/study-snapshot-${SHA7}.zip" "deliveries/${SLUG}/"
+          printf 'files=%s\ntag=%s\n' "study-snapshot-${SHA7}.zip" "${SLUG}" > "deliveries/${SLUG}/deliver.env"
+          printf 'run_url=%s\nsource_sha=%s\nref=%s\npng_count=%s\n' "$RUN_URL" "$SRC_SHA" "$INPUT_REF" "$N" > "deliveries/${SLUG}/meta.txt"
+          git config user.name "mobile-ci"
+          git config user.email "mobile-ci@users.noreply.github.com"
+          git add -A
+          git commit -m "ci: ${SLUG} (${N} png, run ${RUN_ID})" --allow-empty
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git push origin dist
