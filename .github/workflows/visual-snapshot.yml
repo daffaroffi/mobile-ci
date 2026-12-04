@@ -89,7 +89,7 @@ jobs:
           echo "Capturing: $LIST"
           for d in $LIST; do
             echo "=== harness/$d ==="
-            if ! (cd "harness/$d" && THEOS="$HOME/theos" ./build.sh); then
+            if ! (cd "harness/$d" && THEOS="$HOME/theos" bash ./build.sh); then
               echo "::warning::harness/$d build failed"
               continue
             fi
