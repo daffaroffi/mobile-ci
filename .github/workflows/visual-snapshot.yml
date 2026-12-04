@@ -98,12 +98,16 @@ jobs:
             BID=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")
             xcrun simctl install "$SIM_ID" "$APP"
             if [ "$d" = "morph" ]; then
-              SIMCTL_CHILD_MORPH_T=0.4 xcrun simctl launch "$SIM_ID" "$BID"
+              SIMCTL_CHILD_MORPH_T=0.4 xcrun simctl launch --console-pty "$SIM_ID" "$BID" > "snapshots/${d}.log" 2>&1 &
+              APP_PID=$!
+              sleep 2
+              xcrun simctl io "$SIM_ID" screenshot "snapshots/${d}.png"
+              wait "$APP_PID" || true
             else
               xcrun simctl launch "$SIM_ID" "$BID"
+              sleep 4
+              xcrun simctl io "$SIM_ID" screenshot "snapshots/${d}.png"
             fi
-            sleep 4
-            xcrun simctl io "$SIM_ID" screenshot "snapshots/${d}.png"
             xcrun simctl terminate "$SIM_ID" "$BID" 2>/dev/null || true
           done
           N=$(find snapshots -name '*.png' | wc -l | tr -d ' ')
