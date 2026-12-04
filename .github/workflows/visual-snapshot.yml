@@ -64,7 +64,7 @@ jobs:
       - name: Install theos (logos generator only)
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/theos/theos.git "$HOME/theos"
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
 
       - name: Build + capture each harness
@@ -104,8 +104,8 @@ jobs:
           done
           N=$(find snapshots -name '*.png' | wc -l | tr -d ' ')
           echo "png_count=$N"
-          [ "$N" -gt 0 ] || { echo "::error::0 PNG captured"; exit 1; }
           echo "snapshots_dir=$(pwd)/snapshots" >> "$GITHUB_OUTPUT"
+          [ "$N" -gt 0 ] || { echo "::error::0 PNG captured"; exit 1; }
 
       - name: Push snapshots to private dist branch
         if: always()
@@ -117,6 +117,10 @@ jobs:
           INPUT_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
+          if [ "${{ steps.shots.outcome }}" != "success" ]; then
+            echo "Snapshot step failed; upload diagnostic artifact from Actions instead."
+            exit 0
+          fi
           SHOTS_DIR="${{ steps.shots.outputs.snapshots_dir }}"
           N=$(find "$SHOTS_DIR" -name '*.png' | wc -l | tr -d ' ')
           [ "$N" -gt 0 ] || { echo "::error::0 PNG captured"; exit 1; }
