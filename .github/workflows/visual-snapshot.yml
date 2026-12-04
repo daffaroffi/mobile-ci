@@ -21,8 +21,8 @@ on:
 permissions: {}
 
 concurrency:
-  group: visual-snapshot-${{ inputs.ref }}
-  cancel-in-progress: true
+  group: visual-snapshot-${{ inputs.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   snapshot:
