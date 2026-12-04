@@ -44,10 +44,8 @@ jobs:
         id: sim
         run: |
           set -euo pipefail
-          # simctl sorts runtimes ascending, so the LAST "-- iOS" block holds
-          # the newest runtime; older images fail to boot.
+          # Use an available iPhone without assuming how runtime blocks sort.
           DEVICE_LINE=$(xcrun simctl list devices available \
-            | awk '/^-- iOS/{blk=""} {blk = blk "\n" $0} END{print blk}' \
             | grep -i 'iPhone' \
             | head -1)
           DEST_ID=$(printf '%s' "$DEVICE_LINE" \
@@ -55,7 +53,7 @@ jobs:
           if [ -z "$DEST_ID" ]; then
             echo "::error::No iPhone simulator available"; exit 1
           fi
-          echo "Simulator picked: (iPhone)"
+          echo "Simulator picked: $DEVICE_LINE"
           echo "id=$DEST_ID" >> "$GITHUB_OUTPUT"
           xcrun simctl bootstatus "$DEST_ID" -b
 
@@ -86,6 +84,9 @@ jobs:
           done
           LIST=${SCREENS:-$ALL}
           echo "Capturing: $LIST"
+          uname -m
+          xcodebuild -version
+          xcrun simctl list runtimes
           for d in $LIST; do
             echo "=== harness/$d ==="
             if ! (cd "harness/$d" && THEOS="$HOME/theos" bash ./build.sh); then
@@ -117,7 +118,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ steps.shots.outcome }}" != "success" ]; then
-            echo "Snapshot step failed; upload diagnostic artifact from Actions instead."
+            echo "Snapshot step failed; no snapshots to deliver."
             exit 0
           fi
           SHOTS_DIR="${{ steps.shots.outputs.snapshots_dir }}"
