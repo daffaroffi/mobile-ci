@@ -98,15 +98,22 @@ jobs:
             BID=$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")
             xcrun simctl install "$SIM_ID" "$APP"
             if [ "$d" = "morph" ]; then
-              SIMCTL_CHILD_MORPH_T=0.4 xcrun simctl launch --console-pty "$SIM_ID" "$BID" > "snapshots/${d}.log" 2>&1 &
-              APP_PID=$!
-              sleep 2
-              xcrun simctl io "$SIM_ID" screenshot "snapshots/${d}.png"
-              # --console-pty keeps the launch process attached while the app runs;
-              # kill it once captured so the step can finish.
-              kill "$APP_PID" 2>/dev/null || true
-              pkill -f "simctl launch --console-pty $SIM_ID $BID" 2>/dev/null || true
-              wait "$APP_PID" 2>/dev/null || true
+              # Two frames worth studying: mid-morph (0.4) and fully opened (1.0).
+              for T in 0.4 1.0; do
+                OUT_NAME="morph-t${T}.png"
+                [ "$T" = "0.4" ] && OUT_NAME="morph.png"
+                SIMCTL_CHILD_MORPH_T="$T" xcrun simctl launch --console-pty "$SIM_ID" "$BID" > "snapshots/${d}-t${T}.log" 2>&1 &
+                APP_PID=$!
+                sleep 3
+                xcrun simctl io "$SIM_ID" screenshot "snapshots/${OUT_NAME}"
+                # --console-pty keeps the launch process attached while the app runs;
+                # kill it once captured so the step can finish.
+                kill "$APP_PID" 2>/dev/null || true
+                pkill -f "simctl launch --console-pty $SIM_ID $BID" 2>/dev/null || true
+                wait "$APP_PID" 2>/dev/null || true
+                xcrun simctl terminate "$SIM_ID" "$BID" 2>/dev/null || true
+                sleep 1
+              done
             else
               xcrun simctl launch "$SIM_ID" "$BID"
               sleep 4
