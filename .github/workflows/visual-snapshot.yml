@@ -102,7 +102,11 @@ jobs:
               APP_PID=$!
               sleep 2
               xcrun simctl io "$SIM_ID" screenshot "snapshots/${d}.png"
-              wait "$APP_PID" || true
+              # --console-pty keeps the launch process attached while the app runs;
+              # kill it once captured so the step can finish.
+              kill "$APP_PID" 2>/dev/null || true
+              pkill -f "simctl launch --console-pty $SIM_ID $BID" 2>/dev/null || true
+              wait "$APP_PID" 2>/dev/null || true
             else
               xcrun simctl launch "$SIM_ID" "$BID"
               sleep 4
