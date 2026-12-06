@@ -1,0 +1,153 @@
+name: iOS Pustaka metadata perf
+
+# Uji terukur untuk perubahan "metadata pustaka instan":
+#   - sheet detail menampilkan "N halaman · X MB" TANPA jaringan
+#   - waktu tampil diukur dengan XCTClockMetric (5 iterasi)
+#   - kondisi "sebelum" direproduksi lewat -uiTestNoSeed (tanpa seed/cache)
+#
+# Trigger manual saja: butuh 1 build + N launch app, hemat kuota CI.
+
+on:
+  workflow_dispatch:
+  # File workflow dibaca dari HEAD PR, jadi trigger PR ini berjalan tanpa
+  # harus menunggu merge ke master (workflow_dispatch mensyaratkan file ada
+  # di default branch).
+  pull_request:
+    paths:
+      - 'ios/**'
+      - 'backend/gateway/pustaka_metadata.py'
+      - 'backend/scripts/generate_pustaka_seed.py'
+      - '.github/workflows/ios-pustaka-perf.yml'
+
+concurrency:
+  group: ios-pustaka-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Measure time-to-metadata
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Cache SPM dependencies
+        uses: actions/cache@v4
+        with:
+          path: ios/.build
+          key: ${{ runner.os }}-spm-${{ hashFiles('ios/Package.resolved', 'ios/Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Verify seed resource is bundled
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          # project.yml harus memasukkan Resources/ sebagai build phase resources;
+          # tanpa itu seed tidak ikut ke app bundle dan uji ini akan gagal.
+          xcodebuild -project Utusu.xcodeproj -scheme Utusu -showBuildSettings \
+            | grep -q 'PRODUCT_NAME = Utusu'
+          ls -la Utusu/Resources 2>/dev/null || true
+          find . -name 'pustaka-seed.json' -not -path './build/*' | sed 's/^/seed: /'
+          test -f Sources/Utuusu/Resources/pustaka-seed.json || {
+            echo "::error::pustaka-seed.json tidak ada di Sources/Utuusu/Resources"; exit 1; }
+          echo "Seed bytes: $(wc -c < Sources/Utuusu/Resources/pustaka-seed.json)"
+
+      - name: Resolve SPM dependencies
+        working-directory: ios
+        run: xcodebuild -resolvePackageDependencies -project Utusu.xcodeproj -scheme Utusu
+
+      - name: Pick + preboot simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          DEVICE_LINE=$(xcrun simctl list devices available \
+            | awk '/^-- iOS/{blk=""} {blk = blk "\n" $0} END{print blk}' \
+            | grep -i 'iPhone' \
+            | head -1)
+          DEST_ID=$(printf '%s' "$DEVICE_LINE" \
+            | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
+          if [ -z "$DEST_ID" ]; then
+            echo "::error::Tidak ada simulator iPhone tersedia"; exit 1
+          fi
+          echo "Simulator dipilih:$DEVICE_LINE"
+          echo "id=$DEST_ID" >> "$GITHUB_OUTPUT"
+          xcrun simctl bootstatus "$DEST_ID" -b
+
+      - name: Build for testing
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Utusu.xcodeproj \
+            -scheme Utusu \
+            -destination "id=${{ steps.sim.outputs.id }}" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build-for-testing
+
+      - name: Report app bundle size
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          APP=$(find build/Build/Products -name 'Utusu.app' -maxdepth 4 | head -1)
+          echo "Bundle: $APP"
+          du -sh "$APP"
+          du -sb "$APP" | awk '{printf "Bundle bytes: %d\n", $1}'
+          if [ -f "$APP/pustaka-seed.json" ]; then
+            echo "Seed in bundle: yes ($(wc -c < "$APP/pustaka-seed.json") bytes)"
+          else
+            echo "Seed in bundle: no"; exit 1
+          fi
+
+      - name: Run perf tests
+        working-directory: ios
+        env:
+          TEST_RUNNER_PUSTAKA_PERF: "1"
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Utusu.xcodeproj \
+            -scheme Utusu \
+            -destination "id=${{ steps.sim.outputs.id }}" \
+            -derivedDataPath build \
+            -resultBundlePath PerfBundle.xcresult \
+            -parallel-testing-enabled NO \
+            -only-testing:UtusuUITests/PustakaMetadataPerformanceTests \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            test-without-building
+
+      - name: Extract timing lines
+        if: always()
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcrun xcresulttool get test-results tests --path PerfBundle.xcresult \
+            > tests.json 2>/dev/null || true
+          echo "=== PUSTAKA_PERF markers ==="
+          grep -aoE 'PUSTAKA_PERF_[A-Z_]+ [0-9a-zA-Z]+' tests.json | sort | uniq -c || true
+          echo "=== XCTClockMetric (mean seconds) ==="
+          grep -aoE '"time"\s*:\s*\{[^}]*' tests.json | head -20 || true
+
+      - name: Upload perf result bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-pustaka-perf-xcresult
+          path: ios/PerfBundle.xcresult
+          if-no-files-found: warn
+          retention-days: 14
