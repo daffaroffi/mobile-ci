@@ -7,20 +7,21 @@ name: iOS Pustaka metadata perf
 #
 # Trigger manual saja: butuh 1 build + N launch app, hemat kuota CI.
 
+# Workflow lives in daffaroffi/mobile-ci; source app stays in daffaroffi/utusu.my.id.
+# Set SOURCE_REF to tested app branch/SHA when manually dispatching.
 on:
   workflow_dispatch:
-  # File workflow dibaca dari HEAD PR, jadi trigger PR ini berjalan tanpa
-  # harus menunggu merge ke master (workflow_dispatch mensyaratkan file ada
-  # di default branch).
-  pull_request:
-    paths:
-      - 'ios/**'
-      - 'backend/gateway/pustaka_metadata.py'
-      - 'backend/scripts/generate_pustaka_seed.py'
-      - '.github/workflows/ios-pustaka-perf.yml'
+    inputs:
+      source_ref:
+        description: "Branch, tag, or commit SHA in daffaroffi/utusu.my.id"
+        required: true
+        default: "perf/pustaka-cache"
+        type: string
+  repository_dispatch:
+    types: [pustaka-perf]
 
 concurrency:
-  group: ios-pustaka-perf-${{ github.ref }}
+  group: ios-pustaka-perf-${{ github.event.client_payload.source_ref || inputs.source_ref || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -33,6 +34,24 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: mobile-ci
+
+      - name: Checkout app source
+        uses: actions/checkout@v4
+        with:
+          repository: daffaroffi/utusu.my.id
+          ref: ${{ github.event.client_payload.source_ref || inputs.source_ref || 'perf/pustaka-cache' }}
+          path: app-source
+          persist-credentials: false
+
+      - name: Verify source revision
+        id: source
+        working-directory: app-source
+        run: |
+          set -euo pipefail
+          echo "Source: daffaroffi/utusu.my.id@$(git rev-parse HEAD)"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -40,17 +59,17 @@ jobs:
       - name: Cache SPM dependencies
         uses: actions/cache@v4
         with:
-          path: ios/.build
-          key: ${{ runner.os }}-spm-${{ hashFiles('ios/Package.resolved', 'ios/Package.swift') }}
+          path: app-source/ios/.build
+          key: ${{ runner.os }}-spm-${{ hashFiles('app-source/ios/Package.resolved', 'app-source/ios/Package.swift') }}
           restore-keys: |
             ${{ runner.os }}-spm-
 
       - name: Generate Xcode project
-        working-directory: ios
+        working-directory: app-source/ios
         run: xcodegen generate
 
       - name: Verify seed resource is bundled
-        working-directory: ios
+        working-directory: app-source/ios
         run: |
           set -euo pipefail
           # project.yml harus memasukkan Resources/ sebagai build phase resources;
@@ -64,7 +83,7 @@ jobs:
           echo "Seed bytes: $(wc -c < Sources/Utuusu/Resources/pustaka-seed.json)"
 
       - name: Resolve SPM dependencies
-        working-directory: ios
+        working-directory: app-source/ios
         run: xcodebuild -resolvePackageDependencies -project Utusu.xcodeproj -scheme Utusu
 
       - name: Pick + preboot simulator
@@ -85,7 +104,7 @@ jobs:
           xcrun simctl bootstatus "$DEST_ID" -b
 
       - name: Build for testing
-        working-directory: ios
+        working-directory: app-source/ios
         run: |
           set -euo pipefail
           xcodebuild \
@@ -99,7 +118,7 @@ jobs:
             build-for-testing
 
       - name: Report app bundle size
-        working-directory: ios
+        working-directory: app-source/ios
         run: |
           set -euo pipefail
           APP=$(find build/Build/Products -name 'Utusu.app' -maxdepth 4 | head -1)
@@ -113,7 +132,7 @@ jobs:
           fi
 
       - name: Run perf tests
-        working-directory: ios
+        working-directory: app-source/ios
         env:
           TEST_RUNNER_PUSTAKA_PERF: "1"
         run: |
@@ -133,7 +152,7 @@ jobs:
 
       - name: Extract timing lines
         if: always()
-        working-directory: ios
+        working-directory: app-source/ios
         run: |
           set -euo pipefail
           xcrun xcresulttool get test-results tests --path PerfBundle.xcresult \
@@ -147,7 +166,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ios-pustaka-perf-xcresult
+          name: ios-pustaka-perf-xcresult-${{ steps.source.outputs.sha }}
           path: ios/PerfBundle.xcresult
           if-no-files-found: warn
           retention-days: 14
