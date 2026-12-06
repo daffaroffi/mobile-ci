@@ -126,9 +126,10 @@ jobs:
           APP=$(find build/Build/Products -name 'Utusu.app' -maxdepth 4 | head -1)
           echo "Bundle: $APP"
           du -sh "$APP"
-          du -sb "$APP" | awk '{printf "Bundle bytes: %d\n", $1}'
-          if [ -f "$APP/pustaka-seed.json" ]; then
-            echo "Seed in bundle: yes ($(wc -c < "$APP/pustaka-seed.json") bytes)"
+          echo "Bundle bytes: $(find "$APP" -type f -exec stat -f '%z' {} + | awk '{s+=$1} END{print s}')"
+          SEED=$(find "$APP" -name 'pustaka-seed.json' | head -1)
+          if [ -n "$SEED" ]; then
+            echo "Seed in bundle: yes ($SEED, $(wc -c < "$SEED") bytes)"
           else
             echo "Seed in bundle: no"; exit 1
           fi
