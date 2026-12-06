@@ -43,6 +43,8 @@ jobs:
           repository: daffaroffi/utusu.my.id
           ref: ${{ github.event.client_payload.source_ref || inputs.source_ref || 'perf/pustaka-cache' }}
           path: app-source
+          # Repo sumber PRIVAT: butuh deploy key read-only dari secret ini.
+          ssh-key: ${{ secrets.CHECKOUT_KEY }}
           persist-credentials: false
 
       - name: Verify source revision
@@ -155,6 +157,7 @@ jobs:
         working-directory: app-source/ios
         run: |
           set -euo pipefail
+          [ -d PerfBundle.xcresult ] || { echo "no xcresult (build/checkout gagal)"; exit 0; }
           xcrun xcresulttool get test-results tests --path PerfBundle.xcresult \
             > tests.json 2>/dev/null || true
           echo "=== PUSTAKA_PERF markers ==="
