@@ -1,0 +1,218 @@
+name: iOS UI Screenshots (layout QA)
+
+# Cross-repo CI. Source lives in the PRIVATE repo daffaroffi/utusu.my.id;
+# this public repo holds the workflow only. Screenshots are pushed to the
+# private repo's `dist` branch — nothing about the app is published here.
+# Public log carries only fixed strings; any failure detail goes to the
+# private dist branch as a log file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch / tag / SHA in the private repo to test"
+        required: false
+        default: "fix/ios-review-20261206"
+
+permissions: {}
+
+concurrency:
+  group: ios-shots-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    name: Capture screenshots
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - name: Check out private source repo (read-only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: daffaroffi/utusu.my.id
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.CHECKOUT_KEY }}
+          persist-credentials: false
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      # No SPM/DerivedData cache: cache keys would be public, and cache
+      # contents could leak private file paths. Cold SPM resolution only.
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Resolve SPM dependencies
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project Utusu.xcodeproj -scheme Utusu > resolve.log 2>&1 \
+            || { echo "spm resolve failed"; exit 1; }
+
+      - name: Pick + preboot simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          # Last "-- iOS" block = newest runtime (older runtimes fail boot).
+          DEVICE_LINE=$(xcrun simctl list devices available \
+            | awk '/^-- iOS/{blk=""} {blk = blk "\n" $0} END{print blk}' \
+            | grep -i 'iPhone' \
+            | head -1)
+          DEST_ID=$(printf '%s' "$DEVICE_LINE" \
+            | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
+          if [ -z "$DEST_ID" ]; then
+            echo "::error::no simulator available"; exit 1
+          fi
+          echo "id=$DEST_ID" >> "$GITHUB_OUTPUT"
+          xcrun simctl bootstatus "$DEST_ID" -b
+
+      # Full build output goes to build.log (pushed to private dist on
+      # failure). Public log carries only fixed strings.
+      - name: Build for testing
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild -quiet \
+            -project Utusu.xcodeproj \
+            -scheme Utusu \
+            -destination "id=${{ steps.sim.outputs.id }}" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build-for-testing > build.log 2>&1 || { echo "build failed"; exit 1; }
+
+      - name: Push build log to private dist branch (on failure)
+        if: failure()
+        env:
+          DELIVER_KEY: ${{ secrets.DELIVER_KEY }}
+          PRIVATE_REPO: daffaroffi/utusu.my.id
+          RUN_ID: ${{ github.run_id }}
+          STEP_LOG: build.log
+        run: |
+          set -euo pipefail
+          test -f ios/build.log
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DELIVER_KEY" > ~/.ssh/id_deliver
+          chmod 600 ~/.ssh/id_deliver
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
+            git clone --depth 1 --branch dist "git@github.com:${PRIVATE_REPO}.git" logwork \
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" logwork; cd logwork; git checkout --orphan dist; git rm -rf -q .; cd ..; }
+          cd logwork
+          git checkout dist 2>/dev/null || git checkout -b dist
+          mkdir -p buildlogs
+          cp "../ios/${STEP_LOG}" "buildlogs/ios-shots-${RUN_ID}.log"
+          git config user.name "mobile-ci"
+          git config user.email "mobile-ci@users.noreply.github.com"
+          git add -A
+          git commit -m "ci: ios shots log (run ${RUN_ID})" --allow-empty
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git push origin dist
+
+      # xcodebuild test output → test.log (private on failure). Public log
+      # carries only the fixed test result line.
+      - name: Run UI tests (all pages, one run)
+        working-directory: ios
+        env:
+          # TEST_RUNNER_ prefix forwards env into the XCTest runner.
+          # GitHub masks the secret value in logs; token never enters code,
+          # arguments, or attachments.
+          TEST_RUNNER_UTUSU_TEST_TOKEN: ${{ secrets.UTUSU_TEST_TOKEN }}
+          TEST_RUNNER_UTUSU_TEST_CAMPUS: ut
+          TEST_RUNNER_UTUSU_TEST_USER_ID: "1"
+          TEST_RUNNER_UTUSU_TEST_EMAIL: uitest@example.invalid
+        run: |
+          set -euo pipefail
+          xcodebuild -quiet \
+            -project Utusu.xcodeproj \
+            -scheme Utusu \
+            -destination "id=${{ steps.sim.outputs.id }}" \
+            -derivedDataPath build \
+            -resultBundlePath ResultBundle.xcresult \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            test-without-building > test.log 2>&1 || { echo "uitest failed"; exit 1; }
+
+      - name: Push test log to private dist branch (on failure)
+        if: failure()
+        env:
+          DELIVER_KEY: ${{ secrets.DELIVER_KEY }}
+          PRIVATE_REPO: daffaroffi/utusu.my.id
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          test -f ios/test.log
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DELIVER_KEY" > ~/.ssh/id_deliver
+          chmod 600 ~/.ssh/id_deliver
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
+            git clone --depth 1 --branch dist "git@github.com:${PRIVATE_REPO}.git" logwork \
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" logwork; cd logwork; git checkout --orphan dist; git rm -rf -q .; cd ..; }
+          cd logwork
+          git checkout dist 2>/dev/null || git checkout -b dist
+          mkdir -p buildlogs
+          cp ../ios/test.log "buildlogs/ios-shots-test-${RUN_ID}.log"
+          git config user.name "mobile-ci"
+          git config user.email "mobile-ci@users.noreply.github.com"
+          git add -A
+          git commit -m "ci: ios shots test log (run ${RUN_ID})" --allow-empty
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git push origin dist
+
+      - name: Extract screenshots from xcresult
+        if: always()
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          mkdir -p screenshots
+          if xcrun xcresulttool export attachments \
+              --path ResultBundle.xcresult \
+              --output-path screenshots 2>/dev/null; then
+            echo "attachments exported"
+          else
+            echo "::warning::attachment export failed; no screenshots this run"
+            exit 0
+          fi
+          ls screenshots/ | wc -l
+
+      # Screenshots are app UI only (no private data by construction: mock
+      # seed uses uitest@example.invalid). Still delivered to the private
+      # dist branch, not to any public artifact.
+      - name: Push screenshots to private dist branch
+        if: always()
+        env:
+          DELIVER_KEY: ${{ secrets.DELIVER_KEY }}
+          PRIVATE_REPO: daffaroffi/utusu.my.id
+          RUN_ID: ${{ github.run_id }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          test -d ios/screenshots
+          COUNT=$(ls ios/screenshots | wc -l | tr -d ' ')
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::warning::no screenshots exported"; exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DELIVER_KEY" > ~/.ssh/id_deliver
+          chmod 600 ~/.ssh/id_deliver
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" \
+            git clone --depth 1 --branch dist "git@github.com:${PRIVATE_REPO}.git" distwork \
+            || { GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git clone --depth 1 "git@github.com:${PRIVATE_REPO}.git" distwork; cd distwork; git checkout --orphan dist; git rm -rf -q .; cd ..; }
+          cd distwork
+          git checkout dist 2>/dev/null || git checkout -b dist
+          SLUG="ios-shots-run-${RUN_ID}"
+          mkdir -p "deliveries/${SLUG}"
+          cp -R ../ios/screenshots/ "deliveries/${SLUG}/"
+          printf 'run_url=%s\nsource_ref=%s\ncount=%s\n' \
+            "${{ github.server_url }}/daffaroffi/mobile-ci/actions/runs/${RUN_ID}" \
+            "$INPUT_REF" "$COUNT" > "deliveries/${SLUG}/meta.txt"
+          git config user.name "mobile-ci"
+          git config user.email "mobile-ci@users.noreply.github.com"
+          git add -A
+          git commit -m "ci: ${SLUG} (${COUNT} shots, ref ${INPUT_REF})" --allow-empty
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_deliver" git push origin dist
