@@ -24,7 +24,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: daffaroffi/utusu.my.id
-          ref: 380ce9c2b19fa0d7b4431740af1498d783ade12c
+          ref: c47b7d2c8447be8d57db7d49cd023f649577252a
           ssh-key: ${{ secrets.CHECKOUT_KEY }}
           persist-credentials: false
 
