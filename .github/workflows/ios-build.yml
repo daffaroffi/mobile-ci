@@ -11,7 +11,7 @@ on:
       source_sha:
         description: "Commit SHA di repo private utusu.my.id; kosong = pakai pin di bawah"
         required: false
-        default: ""
+        default: "9b290d8edc55d00e83e6205212fcfe036c4a319a"
 
 permissions: {}
 
@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: daffaroffi/utusu.my.id
-          ref: ${{ inputs.source_sha || '69ac4e79acb1bfedb6c32c805c2dfcaa52d4d21c' }}
+          ref: ${{ inputs.source_sha || '9b290d8edc55d00e83e6205212fcfe036c4a319a' }}
           ssh-key: ${{ secrets.CHECKOUT_KEY }}
           persist-credentials: false
 
